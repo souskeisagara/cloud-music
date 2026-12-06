@@ -11,6 +11,7 @@ import {
   weapiRequest,
 } from "./api.js";
 import {
+  cachedSongPrivilege,
   fetchPlaylistTrackIDSet,
   fetchPlaylistTracksPage,
   hydrateItemsArtistAvatars,
@@ -21,7 +22,8 @@ import {
 import { t } from "./i18n.js";
 
 function songToAccountRow(song, removable = false) {
-  const mapped = mapSongItem(song);
+  const sid = positiveID(song?.id);
+  const mapped = mapSongItem(song, { privilege: song?.privilege || cachedSongPrivilege(sid) });
   if (!mapped) return undefined;
   const row = {
     id: mapped.ref.id,

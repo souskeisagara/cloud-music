@@ -1,5 +1,7 @@
 // EAPI / WeAPI transport built on MikuTV's native host.crypto primitives.
 
+import { t } from "./i18n.js";
+
 export const MUSIC_ORIGIN = "https://music.163.com";
 export const MUSIC_REFERER = "https://music.163.com";
 export const EAPI_HOST = "https://interface.music.163.com";
@@ -548,6 +550,33 @@ export function artistsFromSong(song) {
     : { id: "0", name: joined };
 }
 
+export function replacementSongID(song) {
+  const orig = positiveID(song?.id);
+  const rep = positiveID(song?.noCopyrightRcmd?.songId);
+  return rep && rep !== orig ? rep : "";
+}
+
+export function isSongCloudOwned(song, priv) {
+  const p = priv || song?.privilege;
+  return Boolean(p?.cs === true || (song?.pc && typeof song.pc === "object"));
+}
+
+export function isSongCopyrightBlocked(song, priv) {
+  if (isSongCloudOwned(song, priv)) return false;
+  const p = priv || song?.privilege;
+  if (p && typeof p === "object" && p.st !== undefined && p.st !== null) {
+    const st = Number(p.st);
+    if (Number.isFinite(st)) {
+      return st < 0;
+    }
+  }
+  return Boolean(song?.noCopyrightRcmd && typeof song.noCopyrightRcmd === "object");
+}
+
+export function isSongUnavailable(song, priv) {
+  return isSongCopyrightBlocked(song, priv) && !replacementSongID(song);
+}
+
 export function mapSongItem(song, extra = {}) {
   const id = positiveID(song?.id);
   const title = text(song?.name);
@@ -560,6 +589,7 @@ export function mapSongItem(song, extra = {}) {
   const albumName = text(album?.name);
   const alias = Array.isArray(song?.alia) && song.alia.length > 0 ? text(song.alia[0]) : "";
   const mvid = positiveID(song?.mv ?? song?.mvid);
+  const unavailable = isSongUnavailable(song, extra.privilege);
   const subtitleParts = [];
   if (creator?.name) subtitleParts.push(creator.name);
   if (albumName) subtitleParts.push(albumName);
@@ -575,7 +605,9 @@ export function mapSongItem(song, extra = {}) {
     durationSeconds,
     category: albumName || extra.category || undefined,
   };
-  if (mvid) {
+  if (unavailable) {
+    item.quality = t().noCopyright;
+  } else if (mvid) {
     item.quality = "MV";
   }
   if (extra.views !== undefined) {

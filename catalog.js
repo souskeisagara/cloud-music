@@ -5,6 +5,7 @@ import {
   avatarCover,
   count,
   eapiRequest,
+  isSongUnavailable,
   mapAlbumItem,
   mapPlaylistItem,
   mapSongItem,
@@ -98,7 +99,7 @@ export async function readLikedSongSet(uid, csrf = "", musicU = "") {
   }
 }
 
-function rememberPrivilege(songID, priv) {
+export function rememberPrivilege(songID, priv) {
   if (!songID || !priv || typeof priv !== "object") return;
   if (songPrivilegeCache.size >= SONG_PRIVILEGE_CACHE_LIMIT && !songPrivilegeCache.has(songID)) {
     const oldest = songPrivilegeCache.keys().next().value;
@@ -106,6 +107,32 @@ function rememberPrivilege(songID, priv) {
   }
   songPrivilegeCache.set(songID, priv);
   sessionCacheSetJSON(`priv:${songID}`, priv, 600);
+}
+
+function attachPrivileges(songs, privileges) {
+  const privMap = new Map();
+  if (Array.isArray(privileges)) {
+    for (let i = 0; i < privileges.length; i++) {
+      const priv = privileges[i];
+      const pid = positiveID(priv?.id);
+      if (pid) {
+        rememberPrivilege(pid, priv);
+        privMap.set(pid, priv);
+      }
+    }
+  }
+  if (Array.isArray(songs)) {
+    for (let i = 0; i < songs.length; i++) {
+      const song = songs[i];
+      const sid = positiveID(song?.id);
+      if (!sid) continue;
+      if (song.privilege && typeof song.privilege === "object") {
+        rememberPrivilege(sid, song.privilege);
+      } else if (privMap.has(sid)) {
+        song.privilege = privMap.get(sid);
+      }
+    }
+  }
 }
 
 export function cachedSongPrivilege(songID) {
@@ -347,6 +374,7 @@ export async function fetchPlaylistTracksPage(playlistID, offset = 0, limit = 40
     );
     const pl = body?.playlist;
     if (!pl) throw { code: "expired" };
+    attachPrivileges(pl.tracks, body?.privileges);
     meta = rememberPlaylistMeta(playlistID, pl);
   }
   const total = meta.ids.length || (Array.isArray(meta.playlist?.tracks) ? meta.playlist.tracks.length : 0);
@@ -394,11 +422,7 @@ export async function fetchSongsByIDs(ids, authOpts = {}) {
       },
       authOpts
     );
-    const privs = Array.isArray(body?.privileges) ? body.privileges : [];
-    for (let j = 0; j < privs.length; j++) {
-      const pid = positiveID(privs[j]?.id);
-      if (pid) rememberPrivilege(pid, privs[j]);
-    }
+    attachPrivileges(body?.songs, body?.privileges);
     if (Array.isArray(body?.songs)) {
       for (let j = 0; j < body.songs.length; j++) out.push(body.songs[j]);
     }
@@ -683,12 +707,17 @@ async function fetchCollectionDetail(kindPrefix, id, secret) {
         const title = text(s?.name);
         if (!sid || !title) return undefined;
         const ar = (s?.ar || []).map((a) => text(a?.name)).filter(Boolean).join(" / ");
+        const priv = s?.privilege || cachedSongPrivilege(sid);
         const seg = {
           title: ar ? `${title} · ${ar}` : title,
           partID: sid,
           ref: { kind: "video", id: sid },
         };
         if (s.dt > 0) seg.durationSeconds = Math.max(1, Math.round(s.dt / 1000));
+        if (isSongUnavailable(s, priv)) {
+          seg.unavailable = true;
+          seg.status = copy.noCopyright;
+        }
         return seg;
       })
       .filter(Boolean);
@@ -732,12 +761,20 @@ async function fetchCollectionDetail(kindPrefix, id, secret) {
         const sid = positiveID(s?.id);
         const title = text(s?.name);
         if (!sid || !title) return undefined;
+        const priv = s?.privilege || cachedSongPrivilege(sid);
+        if (s?.privilege && typeof s.privilege === "object") {
+          rememberPrivilege(sid, s.privilege);
+        }
         const seg = {
           title,
           partID: sid,
           ref: { kind: "video", id: sid },
         };
         if (s.dt > 0) seg.durationSeconds = Math.max(1, Math.round(s.dt / 1000));
+        if (isSongUnavailable(s, priv)) {
+          seg.unavailable = true;
+          seg.status = copy.noCopyright;
+        }
         return seg;
       })
       .filter(Boolean);

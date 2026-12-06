@@ -4,17 +4,21 @@
 import {
   eapiClientLog,
   eapiRequest,
+  isSongCloudOwned,
+  isSongCopyrightBlocked,
+  isSongUnavailable,
   mapSongItem,
   mediaHeaders,
   normalizeHTTPS,
   positiveID,
+  replacementSongID,
   sessionCacheGet,
   sessionCacheGetJSON,
   sessionCacheSet,
   sessionCacheSetJSON,
   text,
 } from "./api.js";
-import { cachedSongPrivilege, fetchPlaylistTracks, fetchSongsByIDs } from "./catalog.js";
+import { cachedSongPrivilege, fetchPlaylistTracks, fetchSongsByIDs, rememberPrivilege } from "./catalog.js";
 import { t } from "./i18n.js";
 
 const AUDIO_LEVELS = [
@@ -65,6 +69,7 @@ function cacheSet(map, key, value, limit) {
 
 function levelRank(raw) {
   switch (text(raw).toLowerCase()) {
+    case "vivid":
     case "jymaster":
     case "sky":
     case "jyeffect":
@@ -91,30 +96,148 @@ function normalizeAudioLevel(raw) {
   return "";
 }
 
+function autoLevelFor(priv) {
+  const plRank = levelRank(priv?.plLevel);
+  if (plRank >= 4) return "hires";
+  if (plRank >= 3) return "lossless";
+  return "exhigh";
+}
+
+function normalizeMatchTitle(raw) {
+  return text(raw).toLowerCase().replace(/[\s\u3000]+/g, "");
+}
+
 async function getSongMeta(songID, authOpts = {}) {
   const cached = songMetaCache.get(songID) || sessionCacheGetJSON(`meta:${songID}`);
-  if (cached && cached.priv) {
+  if (cached && cached.priv && "replacementID" in cached) {
     cacheSet(songMetaCache, songID, cached, 256);
     return cached;
   }
   const songs = await fetchSongsByIDs([songID], authOpts).catch(() => []);
   const song = songs[0] || null;
-  const priv = cachedSongPrivilege(songID);
+  const priv = song?.privilege || cachedSongPrivilege(songID);
   if (song) {
-    const mapped = mapSongItem(song);
+    const mapped = mapSongItem(song, { privilege: priv });
+    const rawArtists = Array.isArray(song?.ar)
+      ? song.ar
+      : Array.isArray(song?.artists)
+        ? song.artists
+        : [];
+    const artistIDs = rawArtists.map((a) => positiveID(a?.id)).filter(Boolean);
+    const artistName = rawArtists.map((a) => text(a?.name)).find(Boolean) || "";
     const meta = {
+      title: text(song?.name),
+      artistIDs,
+      artistName,
       mvid: positiveID(song?.mv ?? song?.mvid),
       albumID: positiveID(song?.al?.id ?? song?.album?.id),
       dt: Number(song?.dt || 0),
       fee: Number(song?.fee ?? priv?.fee ?? 0),
       priv,
+      hasCloud: isSongCloudOwned(song, priv),
+      copyrightBlocked: isSongCopyrightBlocked(song, priv),
+      replacementID: replacementSongID(song),
       mapped,
     };
     cacheSet(songMetaCache, songID, meta, 256);
     sessionCacheSetJSON(`meta:${songID}`, meta, 900);
     return meta;
   }
-  return cached || { mvid: "", albumID: "", dt: 0, fee: 0, priv, mapped: null };
+  return (
+    cached || {
+      title: "",
+      artistIDs: [],
+      artistName: "",
+      mvid: "",
+      albumID: "",
+      dt: 0,
+      fee: 0,
+      priv,
+      hasCloud: false,
+      copyrightBlocked: false,
+      replacementID: "",
+      mapped: null,
+    }
+  );
+}
+
+async function fetchSongURL(songID, level, authOpts = {}) {
+  const validLevel = AUDIO_LEVELS.some((q) => q.id === level) ? level : "exhigh";
+  const encodeType = validLevel === "hires" || validLevel === "lossless" ? "flac" : "mp3";
+  let urlRes = await eapiRequest(
+    "/api/song/enhance/player/url/v1",
+    {
+      ids: `[${songID}]`,
+      level: validLevel,
+      encodeType,
+    },
+    authOpts
+  );
+  let entry = Array.isArray(urlRes?.data) ? urlRes.data[0] : null;
+  let streamURL = normalizeHTTPS(entry?.url);
+  if (!streamURL && validLevel !== "standard" && Number(entry?.code) !== 404) {
+    const fallbackRes = await eapiRequest(
+      "/api/song/enhance/player/url/v1",
+      {
+        ids: `[${songID}]`,
+        level: "standard",
+        encodeType: "mp3",
+      },
+      authOpts
+    ).catch(() => null);
+    const fbEntry = Array.isArray(fallbackRes?.data) ? fallbackRes.data[0] : null;
+    if (normalizeHTTPS(fbEntry?.url)) {
+      urlRes = fallbackRes;
+      entry = fbEntry;
+      streamURL = normalizeHTTPS(fbEntry.url);
+    }
+  }
+  return { entry, streamURL, requestedLevel: validLevel };
+}
+
+async function findSameArtistFallbackID(songID, meta, authOpts = {}) {
+  const wantTitle = normalizeMatchTitle(meta?.title);
+  const artistIDs = Array.isArray(meta?.artistIDs) ? meta.artistIDs : [];
+  if (!wantTitle || artistIDs.length === 0) return "";
+  const cacheKey = `alt:${songID}`;
+  const cached = sessionCacheGet(cacheKey);
+  if (cached !== undefined) return positiveID(cached);
+
+  const query = meta.artistName ? `${meta.title} ${meta.artistName}` : meta.title;
+  const body = await eapiRequest(
+    "/api/cloudsearch/pc",
+    {
+      s: query,
+      type: 1,
+      limit: 15,
+      offset: 0,
+      total: false,
+    },
+    authOpts
+  ).catch(() => null);
+  const songs = Array.isArray(body?.result?.songs) ? body.result.songs : [];
+  let bestID = "";
+  let bestScore = -1;
+  for (let i = 0; i < songs.length; i++) {
+    const cand = songs[i];
+    const cid = positiveID(cand?.id);
+    if (!cid || cid === songID) continue;
+    const priv = cand?.privilege;
+    if (!priv || Number(priv.st) < 0) continue;
+    if (normalizeMatchTitle(cand?.name) !== wantTitle) continue;
+    const candArtists = Array.isArray(cand?.ar) ? cand.ar : Array.isArray(cand?.artists) ? cand.artists : [];
+    const candArtistSet = new Set(candArtists.map((a) => positiveID(a?.id)).filter(Boolean));
+    if (!artistIDs.every((id) => candArtistSet.has(id))) continue;
+    const fee = Number(cand?.fee ?? priv?.fee ?? 0);
+    const pl = Number(priv?.pl || 0);
+    const score = (fee === 4 ? 0 : fee === 1 ? 10 : 100) + (pl > 0 ? 50 : 0) + Math.min(pl / 100000, 20);
+    if (score > bestScore) {
+      bestScore = score;
+      bestID = cid;
+    }
+  }
+  sessionCacheSet(cacheKey, bestID, 600);
+  return bestID;
 }
 
 function audioContentType(typeRaw, url) {
@@ -240,6 +363,7 @@ export async function reportPlayback({ data, secret } = {}) {
 }
 
 async function resolveSongTarget(ref, partID, authOpts = {}) {
+  const copy = t();
   const kind = text(ref?.kind);
   const rawID = text(ref?.id);
   if (kind === "video") {
@@ -256,15 +380,21 @@ async function resolveSongTarget(ref, partID, authOpts = {}) {
           const sid = positiveID(s?.id);
           if (!sid) return undefined;
           const ar = (s?.ar || []).map((a) => text(a?.name)).filter(Boolean).join(" / ");
-          return {
+          const priv = s?.privilege || cachedSongPrivilege(sid);
+          const ep = {
             title: ar ? `${text(s.name)} · ${ar}` : text(s.name),
             partID: sid,
             ref: { kind: "video", id: sid },
             durationSeconds: s.dt > 0 ? Math.max(1, Math.round(s.dt / 1000)) : undefined,
           };
+          if (isSongUnavailable(s, priv)) {
+            ep.unavailable = true;
+            ep.status = copy.noCopyright;
+          }
+          return ep;
         })
         .filter(Boolean);
-      const chosen = positiveID(partID) || episodes[0]?.partID;
+      const chosen = positiveID(partID) || episodes.find((e) => !e.unavailable)?.partID || episodes[0]?.partID;
       if (!chosen) throw { code: "expired" };
       saveSongSource(chosen, id, "list");
       return { songID: chosen, partID: chosen, episodes };
@@ -276,15 +406,24 @@ async function resolveSongTarget(ref, partID, authOpts = {}) {
         .map((s) => {
           const sid = positiveID(s?.id);
           if (!sid) return undefined;
-          return {
+          const priv = s?.privilege || cachedSongPrivilege(sid);
+          if (s?.privilege && typeof s.privilege === "object") {
+            rememberPrivilege(sid, s.privilege);
+          }
+          const ep = {
             title: text(s.name),
             partID: sid,
             ref: { kind: "video", id: sid },
             durationSeconds: s.dt > 0 ? Math.max(1, Math.round(s.dt / 1000)) : undefined,
           };
+          if (isSongUnavailable(s, priv)) {
+            ep.unavailable = true;
+            ep.status = copy.noCopyright;
+          }
+          return ep;
         })
         .filter(Boolean);
-      const chosen = positiveID(partID) || episodes[0]?.partID;
+      const chosen = positiveID(partID) || episodes.find((e) => !e.unavailable)?.partID || episodes[0]?.partID;
       if (!chosen) throw { code: "expired" };
       saveSongSource(chosen, id, "album");
       return { songID: chosen, partID: chosen, episodes };
@@ -368,54 +507,72 @@ export async function resolvePlayback({
     return resolveMVPlan(mvid, songID, target.partID, target.episodes, quality, authOpts);
   }
 
-  const priv = meta.priv;
   const explicitQuality = AUDIO_LEVELS.some((q) => q.id === quality) ? quality : "";
-  const autoLevel = (() => {
-    const plRank = levelRank(priv?.plLevel);
-    if (plRank >= 4) return "hires";
-    if (plRank >= 3) return "lossless";
-    return "exhigh";
-  })();
-  const validLevel = explicitQuality || autoLevel;
-  const encodeType = validLevel === "hires" || validLevel === "lossless" ? "flac" : "mp3";
+  let playSongID = songID;
+  let playMeta = meta;
+  let entry = null;
+  let streamURL = "";
+  let validLevel = explicitQuality || autoLevelFor(meta.priv);
 
-  let urlRes = await eapiRequest(
-    "/api/song/enhance/player/url/v1",
-    {
-      ids: `[${songID}]`,
-      level: validLevel,
-      encodeType,
-    },
-    authOpts
-  );
-  let entry = Array.isArray(urlRes?.data) ? urlRes.data[0] : null;
-  let streamURL = normalizeHTTPS(entry?.url);
-  if (!streamURL && validLevel !== "standard") {
-    const fallbackRes = await eapiRequest(
-      "/api/song/enhance/player/url/v1",
-      {
-        ids: `[${songID}]`,
-        level: "standard",
-        encodeType: "mp3",
-      },
-      authOpts
-    ).catch(() => null);
-    const fbEntry = Array.isArray(fallbackRes?.data) ? fallbackRes.data[0] : null;
-    if (normalizeHTTPS(fbEntry?.url)) {
-      urlRes = fallbackRes;
-      entry = fbEntry;
-      streamURL = normalizeHTTPS(fbEntry.url);
+  if (meta.copyrightBlocked && !meta.hasCloud && meta.replacementID) {
+    playSongID = meta.replacementID;
+    playMeta = await getSongMeta(playSongID, authOpts);
+    validLevel = explicitQuality || autoLevelFor(playMeta.priv);
+    const repRes = await fetchSongURL(playSongID, validLevel, authOpts).catch(() => null);
+    entry = repRes?.entry || null;
+    streamURL = repRes?.streamURL || "";
+    validLevel = repRes?.requestedLevel || validLevel;
+  } else {
+    const primaryRes = await fetchSongURL(songID, validLevel, authOpts);
+    entry = primaryRes.entry;
+    streamURL = primaryRes.streamURL;
+    validLevel = primaryRes.requestedLevel;
+
+    if (!streamURL && !meta.hasCloud && meta.replacementID && meta.replacementID !== songID) {
+      const repMeta = await getSongMeta(meta.replacementID, authOpts);
+      const repLevel = explicitQuality || autoLevelFor(repMeta.priv);
+      const repRes = await fetchSongURL(meta.replacementID, repLevel, authOpts).catch(() => null);
+      if (repRes?.streamURL) {
+        playSongID = meta.replacementID;
+        playMeta = repMeta;
+        entry = repRes.entry;
+        streamURL = repRes.streamURL;
+        validLevel = repRes.requestedLevel;
+      }
     }
   }
+
+  if (
+    !streamURL &&
+    !meta.hasCloud &&
+    (meta.copyrightBlocked || (Number(entry?.code) === 404 && Number(meta.fee || entry?.fee || 0) === 0))
+  ) {
+    const altID = await findSameArtistFallbackID(songID, meta, authOpts);
+    if (altID && altID !== playSongID) {
+      const altMeta = await getSongMeta(altID, authOpts);
+      const altLevel = explicitQuality || autoLevelFor(altMeta.priv);
+      const altRes = await fetchSongURL(altID, altLevel, authOpts).catch(() => null);
+      if (altRes?.streamURL) {
+        playSongID = altID;
+        playMeta = altMeta;
+        entry = altRes.entry;
+        streamURL = altRes.streamURL;
+        validLevel = altRes.requestedLevel;
+      }
+    }
+  }
+
   const durationSec =
     Number(entry?.time || 0) > 0
       ? Number(entry.time) / 1000
-      : meta.dt > 0
-        ? meta.dt / 1000
-        : 0;
+      : playMeta.dt > 0
+        ? playMeta.dt / 1000
+        : meta.dt > 0
+          ? meta.dt / 1000
+          : 0;
 
   if (!streamURL) {
-    const fee = Number(meta.fee || entry?.fee || 0);
+    const fee = Number(playMeta.fee || meta.fee || entry?.fee || 0);
     const restriction = fee === 4 ? "purchase" : fee === 1 ? "membership" : "source";
     return {
       itemID: songID,
@@ -430,7 +587,7 @@ export async function resolvePlayback({
 
   const actualLevel = normalizeAudioLevel(entry?.level);
   const selectedQuality = actualLevel || (AUDIO_LEVELS.some((q) => q.id === validLevel) ? validLevel : "standard");
-  const { qualities, maxRank } = buildAudioQualities(priv, selectedQuality, signedIn);
+  const { qualities, maxRank } = buildAudioQualities(playMeta.priv, selectedQuality, signedIn);
 
   let restriction;
   if (explicitQuality) {
@@ -449,7 +606,12 @@ export async function resolvePlayback({
   const trialInfo = entry?.freeTrialInfo;
   const isTrial = Boolean(trialInfo);
   const trialStartMs = isTrial && Number(trialInfo?.start) > 0 ? Math.round(Number(trialInfo.start) * 1000) : 0;
-  const lrcID = trialStartMs > 0 ? `lrc:${songID}:${trialStartMs}` : `lrc:${songID}`;
+  const lrcID =
+    playSongID !== songID
+      ? `lrc:${playSongID}:${trialStartMs}:${songID}`
+      : trialStartMs > 0
+        ? `lrc:${songID}:${trialStartMs}`
+        : `lrc:${songID}`;
   const contentType = audioContentType(entry?.type, streamURL);
   return {
     itemID: songID,
@@ -516,6 +678,7 @@ function parseLRCLines(raw) {
 
 export async function readSubtitles({ ref, track, secret } = {}) {
   let songID = "";
+  let fallbackSongID = "";
   let offsetSec = 0;
   const trackID = text(track?.id);
   if (trackID.startsWith("lrc:")) {
@@ -525,13 +688,17 @@ export async function readSubtitles({ ref, track, secret } = {}) {
       const ms = Number(parts[2]);
       if (Number.isFinite(ms) && ms > 0) offsetSec = ms / 1000;
     }
+    if (parts[3]) {
+      fallbackSongID = positiveID(parts[3]);
+    }
   }
   if (!songID) {
     songID = positiveID(ref?.id);
   }
   if (!songID) return { cues: [] };
 
-  const body = await eapiRequest(
+  const authOpts = { csrf: text(secret?.csrf), musicU: text(secret?.musicU) };
+  let body = await eapiRequest(
     "/api/song/lyric",
     {
       id: Number(songID),
@@ -539,9 +706,26 @@ export async function readSubtitles({ ref, track, secret } = {}) {
       tv: -1,
       rv: -1,
     },
-    { csrf: text(secret?.csrf), musicU: text(secret?.musicU) }
+    authOpts
   );
-  const primary = parseLRCLines(body?.lrc?.lyric || "");
+  let primary = parseLRCLines(body?.lrc?.lyric || "");
+  if (primary.length === 0 && fallbackSongID && fallbackSongID !== songID) {
+    const fbBody = await eapiRequest(
+      "/api/song/lyric",
+      {
+        id: Number(fallbackSongID),
+        lv: -1,
+        tv: -1,
+        rv: -1,
+      },
+      authOpts
+    ).catch(() => null);
+    const fbPrimary = parseLRCLines(fbBody?.lrc?.lyric || "");
+    if (fbPrimary.length > 0) {
+      body = fbBody;
+      primary = fbPrimary;
+    }
+  }
   if (primary.length === 0) return { cues: [] };
   const trans = parseLRCLines(body?.tlyric?.lyric || "");
 
